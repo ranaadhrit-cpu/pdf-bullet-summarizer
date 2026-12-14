@@ -1,13 +1,23 @@
 
+import os
 import requests
+
 from flask import Flask, render_template, request, jsonify
 from pypdf import PdfReader
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
-OLLAMA_MODEL = "llama3.2:3b"
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+
+# Google AI Studio configuration
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
+
+MODEL = "gemma-4-26b-a4b-it"
+
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/"
+    f"models/{MODEL}:generateContent"
+)
 
 
 @app.route("/")
@@ -21,10 +31,19 @@ def summarize():
     uploaded = request.files.get("pdf")
 
     if not uploaded or uploaded.filename == "":
-        return jsonify({"error": "Please choose a PDF file first."}), 400
+        return jsonify({
+            "error": "Please choose a PDF file first."
+        }), 400
 
     if not uploaded.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Only PDF files are supported."}), 400
+        return jsonify({
+            "error": "Only PDF files are supported."
+        }), 400
+
+    if not GOOGLE_API_KEY:
+        return jsonify({
+            "error": "AI service is not configured. Please try again later."
+        }), 503
 
     try:
         reader = PdfReader(uploaded.stream)
@@ -42,7 +61,7 @@ def summarize():
             }), 422
 
         # Limit document length
-        max_chars = 90000
+        max_chars = 35000
 
         if len(document_text) > max_chars:
             document_text = document_text[:max_chars] + (
@@ -69,42 +88,77 @@ DOCUMENT:
 """
 
         response = requests.post(
-            OLLAMA_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "prompt": prompt,
-                "stream": False
+            GEMINI_URL,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": GOOGLE_API_KEY
             },
-            timeout=(10, 600)
+            json={
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": prompt}
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.2,
+                    "maxOutputTokens": 2048
+                }
+            },
+            timeout=(10, 180)
         )
+
+        if response.status_code == 429:
+            return jsonify({
+                "error": "AI usage limit reached. Please try again later."
+            }), 429
 
         response.raise_for_status()
 
         result = response.json()
 
-        summary = result.get("response", "").strip()
+        candidates = result.get("candidates", [])
+
+        if not candidates:
+            return jsonify({
+                "error": "The AI could not generate a summary. Please try again."
+            }), 502
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+
+        summary = "\n".join(
+            part.get("text", "")
+            for part in parts
+        ).strip()
 
         if not summary:
             return jsonify({
-                "error": "Ollama returned an empty summary."
-            }), 500
+                "error": "The AI returned an empty summary."
+            }), 502
 
         return jsonify({"summary": summary})
 
-    except requests.exceptions.ConnectionError:
-        return jsonify({
-            "error": "Cannot connect to Ollama. Make sure Ollama is running."
-        }), 503
-
     except requests.exceptions.Timeout:
         return jsonify({
-            "error": "Ollama took too long to respond. Try a smaller PDF."
+            "error": "The AI service took too long. Try a smaller PDF."
         }), 504
 
-    except Exception as exc:
+    except requests.exceptions.ConnectionError:
+        return jsonify({
+            "error": "Could not connect to the AI service. Please try again."
+        }), 503
+
+    except requests.exceptions.HTTPError:
+        app.logger.exception("Google AI API request failed")
+        return jsonify({
+            "error": "The AI service rejected the request. Please check the API configuration or try again."
+        }), 502
+
+    except Exception:
         app.logger.exception("PDF summarization failed")
         return jsonify({
-            "error": f"Could not summarize this PDF: {str(exc)}"
+            "error": "Could not summarize this PDF. Please try again."
         }), 500
 
 
@@ -116,4 +170,5 @@ def too_large(_error):
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=80, debug=True)
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port, debug=False)
