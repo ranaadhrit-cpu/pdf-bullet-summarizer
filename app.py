@@ -9,14 +9,13 @@ app = Flask(__name__)
 
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
-# Google AI Studio configuration
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-MODEL = "gemma-4-26b-a4b-it"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/"
-    f"models/{MODEL}:generateContent"
+    f"models/{GEMINI_MODEL}:generateContent"
 )
 
 
@@ -40,9 +39,9 @@ def summarize():
             "error": "Only PDF files are supported."
         }), 400
 
-    if not GOOGLE_API_KEY:
+    if not GEMINI_API_KEY:
         return jsonify({
-            "error": "AI service is not configured. Please try again later."
+            "error": "Gemini API key is not configured on the server."
         }), 503
 
     try:
@@ -61,7 +60,7 @@ def summarize():
             }), 422
 
         # Limit document length
-        max_chars = 35000
+        max_chars = 90000
 
         if len(document_text) > max_chars:
             document_text = document_text[:max_chars] + (
@@ -91,7 +90,7 @@ DOCUMENT:
             GEMINI_URL,
             headers={
                 "Content-Type": "application/json",
-                "x-goog-api-key": GOOGLE_API_KEY
+                "x-goog-api-key": GEMINI_API_KEY
             },
             json={
                 "contents": [
@@ -102,19 +101,33 @@ DOCUMENT:
                     }
                 ],
                 "generationConfig": {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 2048
+                    "temperature": 0.3,
+                    "maxOutputTokens": 4096
                 }
             },
-            timeout=(10, 180)
+            timeout=180
         )
 
-        if response.status_code == 429:
-            return jsonify({
-                "error": "AI usage limit reached. Please try again later."
-            }), 429
+        if response.status_code != 200:
+            app.logger.error(
+                "Gemini API error: HTTP %s - %s",
+                response.status_code,
+                response.text[:1000]
+            )
 
-        response.raise_for_status()
+            if response.status_code == 429:
+                return jsonify({
+                    "error": "Gemini API free usage limit reached. Please try again later."
+                }), 429
+
+            if response.status_code in (401, 403):
+                return jsonify({
+                    "error": "Gemini API authentication or access error. Check your API key and model access."
+                }), 502
+
+            return jsonify({
+                "error": "Gemini could not process this PDF. Please try again."
+            }), 502
 
         result = response.json()
 
@@ -122,8 +135,8 @@ DOCUMENT:
 
         if not candidates:
             return jsonify({
-                "error": "The AI could not generate a summary. Please try again."
-            }), 502
+                "error": "Gemini did not generate a summary. Try another PDF."
+            }), 500
 
         parts = candidates[0].get("content", {}).get("parts", [])
 
@@ -134,31 +147,28 @@ DOCUMENT:
 
         if not summary:
             return jsonify({
-                "error": "The AI returned an empty summary."
-            }), 502
+                "error": "Gemini returned an empty summary."
+            }), 500
 
-        return jsonify({"summary": summary})
+        return jsonify({
+            "summary": summary
+        })
 
     except requests.exceptions.Timeout:
         return jsonify({
-            "error": "The AI service took too long. Try a smaller PDF."
+            "error": "Gemini took too long to respond. Try a smaller PDF."
         }), 504
 
     except requests.exceptions.ConnectionError:
         return jsonify({
-            "error": "Could not connect to the AI service. Please try again."
+            "error": "Could not connect to Gemini. Please try again."
         }), 503
-
-    except requests.exceptions.HTTPError:
-        app.logger.exception("Google AI API request failed")
-        return jsonify({
-            "error": "The AI service rejected the request. Please check the API configuration or try again."
-        }), 502
 
     except Exception:
         app.logger.exception("PDF summarization failed")
+
         return jsonify({
-            "error": "Could not summarize this PDF. Please try again."
+            "error": "An unexpected error occurred while processing the PDF."
         }), 500
 
 
@@ -171,4 +181,4 @@ def too_large(_error):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port)
